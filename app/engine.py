@@ -466,6 +466,41 @@ def analyze(
     return {"ok": ok, "conflict": None, "boards": board_results}
 
 
+def point_intervals(
+    readings: list[ReadingIn], origin: str, targets: Iterable[str]
+) -> dict[str, tuple[float | None, float | None]] | None:
+    """以 ``origin`` 为基准点，推算每个 ``target`` 点相对基准点的最窄区间。
+
+    返回 ``{target: (low, high)}``（单位 mm，即 ``p[target] - p[origin]`` 的可行域）：
+
+    - ``target == origin`` 时恒为 ``(0.0, 0.0)``；
+    - 点不在读数网中、或两点间没有完整读数链时，该点为 ``(None, None)``（无界）；
+    - 整组读数存在负环（互不相容）时，整体返回 ``None``。
+    """
+    if find_negative_cycle(readings) is not None:
+        return None
+    nodes, dist = shortest_path_matrix(readings, [])
+    idx = {name: i for i, name in enumerate(nodes)}
+    out: dict[str, tuple[float | None, float | None]] = {}
+    for t in targets:
+        if t == origin:
+            out[t] = (0.0, 0.0)
+            continue
+        if origin not in idx or t not in idx:
+            out[t] = (None, None)
+            continue
+        i, j = idx[origin], idx[t]
+        upper = dist[i][j]
+        rev = dist[j][i]
+        low = None if rev == math.inf else -rev
+        high = None if upper == math.inf else upper
+        if low is not None and high is not None and low > high:
+            mid = (low + high) / 2
+            low = high = mid
+        out[t] = (low, high)
+    return out
+
+
 def parse_inputs(
     readings_rows: list[dict[str, Any]], boards_rows: list[dict[str, Any]]
 ) -> tuple[list[ReadingIn], list[BoardIn]]:

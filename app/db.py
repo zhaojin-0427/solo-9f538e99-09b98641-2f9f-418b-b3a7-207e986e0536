@@ -102,6 +102,36 @@ CREATE TABLE IF NOT EXISTS orders (
     created_at       TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
 
+CREATE TABLE IF NOT EXISTS slot_sheets (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id          INTEGER NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+    max_slot_width_mm REAL NOT NULL,        -- 单槽限宽
+    min_leftover_mm   REAL NOT NULL,        -- 最小留料宽（板两端与槽间）
+    board_len_mm      REAL NOT NULL,        -- 板长：开单时原单区间下限快照
+    plan_token        INTEGER NOT NULL DEFAULT 1,
+                      -- 槽位版本令牌：每次保存管位/锁定后 +1，用于旧页面锁槽的乐观并发控制
+    created_at        TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    updated_at        TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS slot_pipes (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    sheet_id       INTEGER NOT NULL REFERENCES slot_sheets(id) ON DELETE CASCADE,
+    seq            INTEGER NOT NULL,        -- 管序号 1..24
+    name           TEXT NOT NULL,           -- 管心点名（领用版基准线点标签）
+    clear_width_mm REAL NOT NULL,           -- 所需净宽
+    UNIQUE (sheet_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS slot_locks (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    sheet_id   INTEGER NOT NULL REFERENCES slot_sheets(id) ON DELETE CASCADE,
+    piece_no   INTEGER NOT NULL,            -- 件号 1..领用件数
+    start_mm   REAL NOT NULL,               -- 已锁槽起刻度（相对板起点，固定不变）
+    end_mm     REAL NOT NULL,               -- 已锁槽止刻度
+    locked_at  TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+
 CREATE TABLE IF NOT EXISTS meta (
     key    TEXT PRIMARY KEY,
     value  TEXT NOT NULL
@@ -112,6 +142,8 @@ CREATE INDEX IF NOT EXISTS idx_readings_version ON readings(version_id, seq);
 CREATE INDEX IF NOT EXISTS idx_boards_version ON boards(version_id, seq);
 CREATE INDEX IF NOT EXISTS idx_results_board ON board_results(board_no, published_at);
 CREATE INDEX IF NOT EXISTS idx_orders_board ON orders(board_no, created_at);
+CREATE INDEX IF NOT EXISTS idx_slot_pipes_sheet ON slot_pipes(sheet_id, seq);
+CREATE INDEX IF NOT EXISTS idx_slot_locks_sheet ON slot_locks(sheet_id, piece_no);
 """
 
 
@@ -150,9 +182,10 @@ def init_db(db_path: str, seed: bool = True) -> sqlite3.Connection:
         conn.commit()
         if seed:
             # 延迟导入，避免 engine/seed 循环依赖。
-            from .seed import seed_demo
+            from .seed import seed_demo, seed_slot_demo
 
             seed_demo(conn)
+            seed_slot_demo(conn)
         return conn
     except Exception:
         conn.close()

@@ -260,5 +260,176 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 409)
 
 
+class SlotFlowTest(unittest.TestCase):
+    """墙板开槽单端到端：排槽、锁槽、锁后改管失败、旧页面锁槽退回。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "slots.db")
+        self.app = create_app(db_path=self.db, seed=True)
+        self.client = self.app.test_client()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _demo_order(self, order_no):
+        orders = self.client.get("/api/orders").get_json()["orders"]
+        return next(o for o in orders if o["order_no"] == order_no)
+
+    def _save(self, order_id, pipes, max_w=260, min_left=80):
+        return self.client.post(f"/api/orders/{order_id}/slots/save", json={
+            "max_slot_width_mm": max_w, "min_leftover_mm": min_left,
+            "pipes": pipes})
+
+    def test_seed_slot_sheet_present_and_pages_render(self):
+        o2 = self._demo_order("LY-20261202-001")
+        self.assertEqual(o2["board_no"], "B-103")
+        data = self.client.get(f"/api/orders/{o2['id']}/slots").get_json()
+        self.assertEqual([p["name"] for p in data["pipes"]], ["B", "C", "D"])
+        p1, p2 = data["pieces"]
+        # 件 1 已锁 3 槽、件 2 未锁；槽刻度一致
+        self.assertEqual(p1["locked_slot_count"], 3)
+        self.assertEqual(p1["new_slot_count"], 0)
+        self.assertEqual(p2["locked_slot_count"], 0)
+        self.assertEqual(p2["new_slot_count"], 3)
+        self.assertEqual(
+            [(s["start_mm"], s["end_mm"]) for s in p1["slots"]],
+            [(939.5, 1060.5), (2925.0, 3076.0), (4449.0, 4551.5)],
+        )
+        # 板长按原单下限
+        self.assertEqual(data["sheet"]["board_len_mm"], o2["snapshot_low_mm"])
+
+        page = self.client.get(f"/orders/{o2['id']}/slots")
+        self.assertEqual(page.status_code, 200)
+        text = page.get_data(as_text=True)
+        self.assertIn("墙板开槽单", text)
+        self.assertIn("已锁定", text)
+        self.assertIn("939.500", text)
+        # 领用单详情页有开槽单入口与摘要
+        detail = self.client.get(f"/orders/{o2['id']}").get_data(as_text=True)
+        self.assertIn("墙板开槽单", detail)
+        self.assertIn("已锁 1 件", detail)
+
+    def test_replan_keeps_locked_slots_then_stale_lock_rejected(self):
+        o2 = self._demo_order("LY-20261202-001")
+        oid = o2["id"]
+        token = self.client.get(f"/api/orders/{oid}/slots").get_json()["sheet"]["plan_token"]
+
+        # 改管位（净宽 150->130）：仍落入已锁槽 -> 新增槽 0，起止刻度固定
+        resp = self._save(oid, [
+            {"name": "B", "clear_width_mm": 120},
+            {"name": "C", "clear_width_mm": 130},
+            {"name": "D", "clear_width_mm": 100},
+        ])
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        data = resp.get_json()
+        self.assertEqual(data["pieces"][0]["new_slot_count"], 0)
+        self.assertEqual(
+            [(s["start_mm"], s["end_mm"]) for s in data["pieces"][0]["slots"]],
+            [(939.5, 1060.5), (2925.0, 3076.0), (4449.0, 4551.5)],
+        )
+        new_token = data["sheet"]["plan_token"]
+        self.assertNotEqual(new_token, token)
+
+        # 旧页面锁槽：令牌已变 -> 409 提示刷新并退回
+        stale = self.client.post(f"/api/orders/{oid}/slots/lock",
+                                 json={"piece_no": 2, "plan_token": token})
+        self.assertEqual(stale.status_code, 409)
+        self.assertTrue(stale.get_json()["stale"])
+        self.assertIn("刷新", stale.get_json()["error"])
+        # 件 2 仍未锁
+        data = self.client.get(f"/api/orders/{oid}/slots").get_json()
+        self.assertEqual(data["pieces"][1]["locked_slot_count"], 0)
+
+        # 表单路径的旧令牌锁槽同样 409，页面提示刷新
+        stale_form = self.client.post(f"/orders/{oid}/slots/lock", data={
+            "piece_no": "2", "plan_token": str(token)})
+        self.assertEqual(stale_form.status_code, 409)
+        self.assertIn("锁槽被退回", stale_form.get_data(as_text=True))
+
+        # 用当前令牌锁件 2 -> 成功
+        ok = self.client.post(f"/api/orders/{oid}/slots/lock",
+                              json={"piece_no": 2, "plan_token": new_token})
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.get_json()["pieces"][1]["locked_slot_count"], 3)
+
+    def test_replan_failure_keeps_original_sheet(self):
+        o2 = self._demo_order("LY-20261202-001")
+        oid = o2["id"]
+        # 锁槽后改管失败：管 2 改到点 B，扩出段与件 1 已锁槽相交但未被容纳
+        resp = self._save(oid, [
+            {"name": "B", "clear_width_mm": 120},
+            {"name": "B", "clear_width_mm": 150},
+            {"name": "D", "clear_width_mm": 100},
+        ])
+        self.assertEqual(resp.status_code, 422)
+        reasons = resp.get_json()["reasons"]
+        self.assertTrue(any("已锁槽" in r and "相交" in r for r in reasons), reasons)
+
+        # 原加工单照用：管位、槽位、令牌均未变
+        data = self.client.get(f"/api/orders/{oid}/slots").get_json()
+        self.assertEqual([p["name"] for p in data["pipes"]], ["B", "C", "D"])
+        self.assertEqual(data["pieces"][0]["locked_slot_count"], 3)
+
+        # 板端留料失败：管心改到点 E（贴近板尾）
+        resp = self._save(oid, [
+            {"name": "B", "clear_width_mm": 120},
+            {"name": "C", "clear_width_mm": 150},
+            {"name": "E", "clear_width_mm": 100},
+        ])
+        self.assertEqual(resp.status_code, 422)
+        self.assertIn("板端最小留料", resp.get_json()["reasons"][0])
+
+        # 录入校验：未知点 400、超 24 根 400、限宽缺失 400
+        bad = self._save(oid, [{"name": "ZZ", "clear_width_mm": 100}])
+        self.assertEqual(bad.status_code, 400)
+        self.assertIn("不在领用版读数中", bad.get_json()["errors"][0])
+        too_many = self._save(oid, [{"name": "B", "clear_width_mm": 10}] * 25)
+        self.assertEqual(too_many.status_code, 400)
+        missing = self.client.post(f"/api/orders/{oid}/slots/save", json={
+            "pipes": [{"name": "B", "clear_width_mm": 10}]})
+        self.assertEqual(missing.status_code, 400)
+
+    def test_create_slot_sheet_from_scratch_via_form(self):
+        o1 = self._demo_order("LY-20261201-001")
+        oid = o1["id"]
+        # 初始无开槽单
+        data = self.client.get(f"/api/orders/{oid}/slots").get_json()
+        self.assertIsNone(data["sheet"])
+        page = self.client.get(f"/orders/{oid}/slots")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("还没有开槽单", page.get_data(as_text=True))
+
+        # 表单保存（B-101 板：管心点 B，区间 [999.5,1000.5]，净宽 120 -> 槽 [939.5,1060.5]）
+        resp = self.client.post(f"/orders/{oid}/slots/save", data={
+            "max_slot_width_mm": "300", "min_leftover_mm": "50",
+            "pipe_name": ["B", ""], "pipe_width": ["120", ""]},
+            follow_redirects=False)
+        self.assertEqual(resp.status_code, 302)
+        data = self.client.get(f"/api/orders/{oid}/slots").get_json()
+        self.assertEqual(len(data["pieces"]), o1["qty"])
+        slot = data["pieces"][0]["slots"][0]
+        self.assertEqual((slot["start_mm"], slot["end_mm"]), (939.5, 1060.5))
+
+        # 表单锁槽（件 1）
+        token = data["sheet"]["plan_token"]
+        lock = self.client.post(f"/orders/{oid}/slots/lock", data={
+            "piece_no": "1", "plan_token": str(token)}, follow_redirects=False)
+        self.assertEqual(lock.status_code, 302)
+        data = self.client.get(f"/api/orders/{oid}/slots").get_json()
+        self.assertEqual(data["pieces"][0]["locked_slot_count"], 1)
+
+        # 表单排不下：管心点 A 贴板首 -> 422 页面说明原因、原单照用
+        fail = self.client.post(f"/orders/{oid}/slots/save", data={
+            "max_slot_width_mm": "300", "min_leftover_mm": "50",
+            "pipe_name": ["A"], "pipe_width": ["120"]})
+        self.assertEqual(fail.status_code, 422)
+        text = fail.get_data(as_text=True)
+        self.assertIn("原加工单照用", text)
+        self.assertIn("板端最小留料", text)
+        data = self.client.get(f"/api/orders/{oid}/slots").get_json()
+        self.assertEqual([p["name"] for p in data["pipes"]], ["B"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

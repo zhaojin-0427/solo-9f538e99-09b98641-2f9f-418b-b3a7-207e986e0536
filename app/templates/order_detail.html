@@ -29,6 +29,24 @@
       <div><dt>备注</dt><dd>{{ order.note or '—' }}</dd></div>
     </dl>
 
+    <div class="slot-entry">
+      {% if slot_summary %}
+      <div class="slot-entry-info">
+        <strong>墙板开槽单：</strong>已录 {{ slot_summary.pipe_count }} 根管
+        （单槽限宽 {{ mm(slot_summary.sheet.max_slot_width_mm) }} mm ｜ 最小留料 {{ mm(slot_summary.sheet.min_leftover_mm) }} mm
+        ｜ 板长按原单下限 {{ mm(slot_summary.sheet.board_len_mm) }} mm）；
+        {% if slot_summary.locked_piece_count %}
+          已锁 {{ slot_summary.locked_piece_count }} 件 / 共 {{ slot_summary.locked_slot_count }} 槽。
+        {% else %}
+          尚未锁定槽位。
+        {% endif %}
+      </div>
+      {% else %}
+      <div class="slot-entry-info muted">墙板开槽单：尚未录入管位，按件号 1~{{ order.qty }} 分别排槽。</div>
+      {% endif %}
+      <a class="btn btn-primary" href="{{ url_for('web.order_slots', order_id=order.id) }}">墙板开槽单 →</a>
+    </div>
+
     <div class="form-actions">
       <a class="btn btn-primary" href="{{ url_for('web.wood_board', board_no=order.board_no) }}">查看板号现行区间与换版历史</a>
       <a class="btn btn-ghost" href="{{ url_for('web.orders') }}">返回领用单列表</a>

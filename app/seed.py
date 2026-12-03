@@ -7,6 +7,8 @@
    v2 改单草稿已校核通过但尚未发布 —— 木工此时仍查 v1 区间。
 2. HC-DEMO-02 冲突退回单：三条读数构成负环，报告列出冲突读数编号。
 3. HC-DEMO-03 补测示例单：一块板读数链断开（无界），一块板误差过大（过宽）。
+4. 墙板开槽演示（``seed_slot_demo``，独立幂等、老卷也会补齐）：B-103 领用单
+   LY-20261202-001 挂开槽单，3 根管、件 1 已锁槽、件 2 未锁。
 
 幂等：meta 中写入 ``seed_demo`` 标记；已有业务数据时也不会重复播种。
 """
@@ -288,6 +290,97 @@ def seed_demo(conn: sqlite3.Connection) -> bool:
 
     conn.execute(
         "INSERT INTO meta (key, value) VALUES (?, ?)", (SEED_KEY, SEED_VALUE)
+    )
+    conn.commit()
+    return True
+
+
+SLOT_SEED_KEY = "seed_slot_demo"
+SLOT_SEED_VALUE = "v1-2026-12-03"
+SLOT_ORDER_NO = "LY-20261202-001"
+
+
+def seed_slot_demo(conn: sqlite3.Connection) -> bool:
+    """墙板开槽演示数据（独立幂等，老数据卷启动时也会补齐）。
+
+    在 HC-DEMO-01 现行 published 版本的 B-103 上开一张 2 件领用单，
+    并挂开槽单：3 根管（点 B/C/D），单槽限宽 260、最小留料 80，
+    件 1 已锁槽、件 2 未锁。全部经 store 层真实求解生成。
+    """
+    marker = conn.execute(
+        "SELECT value FROM meta WHERE key=?", (SLOT_SEED_KEY,)
+    ).fetchone()
+    if marker is not None:
+        return False
+    if conn.execute(
+        "SELECT 1 FROM orders WHERE order_no=?", (SLOT_ORDER_NO,)
+    ).fetchone():
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?)",
+            (SLOT_SEED_KEY, "existing-order-skip"),
+        )
+        conn.commit()
+        return False
+
+    row = conn.execute(
+        """
+        SELECT br.*, v.id AS version_id, v.version_no, s.id AS sheet_id
+        FROM board_results br
+        JOIN sheet_versions v ON v.id = br.version_id
+        JOIN sheets s ON s.id = v.sheet_id
+        WHERE s.sheet_code='HC-DEMO-01' AND br.board_no='B-103'
+          AND br.status='ok' AND v.status='published'
+        ORDER BY br.published_at DESC, br.id DESC LIMIT 1
+        """
+    ).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?)",
+            (SLOT_SEED_KEY, "no-base-skip"),
+        )
+        conn.commit()
+        return False
+
+    cur = conn.execute(
+        """
+        INSERT INTO orders (order_no, board_no, board_result_id, sheet_id, version_id,
+                            version_no, snapshot_low_mm, snapshot_high_mm,
+                            snapshot_width_mm, allowed_width_mm, start_point,
+                            end_point, qty, maker, note, created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            SLOT_ORDER_NO, "B-103", row["id"], row["sheet_id"], row["version_id"],
+            row["version_no"], row["low_mm"], row["high_mm"], row["width_mm"],
+            row["allowed_width_mm"], "A", "E", 2, "李木工",
+            "主卧背景墙板（墙板开槽演示：3 根管，件 1 已锁槽，件 2 未锁）",
+            "2026-12-02 10:20:00",
+        ),
+    )
+    conn.commit()
+
+    from .store import lock_piece_slots, save_slot_sheet
+
+    order2 = conn.execute("SELECT * FROM orders WHERE id=?", (cur.lastrowid,)).fetchone()
+    save_slot_sheet(
+        conn,
+        order2,
+        260,  # 单槽限宽 mm
+        80,   # 最小留料宽 mm
+        [
+            {"name": "B", "clear_width_mm": 120},
+            {"name": "C", "clear_width_mm": 150},
+            {"name": "D", "clear_width_mm": 100},
+        ],
+    )
+    sheet2 = conn.execute(
+        "SELECT * FROM slot_sheets WHERE order_id=?", (order2["id"],)
+    ).fetchone()
+    lock_piece_slots(conn, order2, 1, sheet2["plan_token"])
+
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?, ?)",
+        (SLOT_SEED_KEY, SLOT_SEED_VALUE),
     )
     conn.commit()
     return True

@@ -5,6 +5,8 @@
 - 只有 ``status='published'`` 的版本是木工可见的“现行区间”来源；
   发布新版本时同单旧 published 版本置为 ``superseded``，数据全部保留。
 - 领用单创建时把当时的合格区间固化为快照列，换版不影响原单查询。
+- 每张领用单可挂一张``墙板开槽单``：管位与参数落库，排槽结果按需实时求解；
+  已锁槽起止刻度固定，槽位版本令牌（plan_token）用于旧页面锁槽的并发退回。
 """
 
 from __future__ import annotations
@@ -13,7 +15,16 @@ import json
 import sqlite3
 from datetime import datetime
 
-from .engine import BoardIn, ReadingIn, analyze, check_status_of, mm3
+from .engine import BoardIn, ReadingIn, analyze, check_status_of, mm3, point_intervals
+from .slotting import (
+    PipeIn,
+    SlotInputError,
+    SlotPlanError,
+    build_segments,
+    parse_params,
+    parse_pipes,
+    plan_piece,
+)
 
 
 def now_str() -> str:
@@ -463,3 +474,257 @@ def create_order(
     )
     db.commit()
     return get_order(db, cur.lastrowid)  # type: ignore[return-value]
+
+
+# ---------------------------------------------------------------------------
+# 墙板开槽单
+# ---------------------------------------------------------------------------
+
+class SlotStaleToken(ValueError):
+    """旧页面锁槽：槽位版本令牌已过期（HTTP 409，提示刷新并退回）。"""
+
+
+def get_slot_sheet(db: sqlite3.Connection, order_id: int) -> sqlite3.Row | None:
+    return db.execute(
+        "SELECT * FROM slot_sheets WHERE order_id=?", (order_id,)
+    ).fetchone()
+
+
+def get_slot_pipes(db: sqlite3.Connection, sheet_id: int) -> list[sqlite3.Row]:
+    return list(
+        db.execute(
+            "SELECT * FROM slot_pipes WHERE sheet_id=? ORDER BY seq", (sheet_id,)
+        )
+    )
+
+
+def get_slot_locks(db: sqlite3.Connection, sheet_id: int) -> list[sqlite3.Row]:
+    return list(
+        db.execute(
+            "SELECT * FROM slot_locks WHERE sheet_id=? "
+            "ORDER BY piece_no, start_mm",
+            (sheet_id,),
+        )
+    )
+
+
+def _order_version_readings(
+    db: sqlite3.Connection, order: sqlite3.Row | dict
+) -> tuple[list[ReadingIn], set[str]]:
+    """领用时那版（订单快照版本）的读数与该版出现的全部点标签。"""
+    rows = db.execute(
+        "SELECT * FROM readings WHERE version_id=? ORDER BY seq, id",
+        (order["version_id"],),
+    ).fetchall()
+    readings = [
+        ReadingIn(
+            code=r["code"],
+            point_a=r["point_a"],
+            point_b=r["point_b"],
+            direction=r["direction"],
+            value_mm=r["value_mm"],
+            error_mm=r["error_mm"],
+        )
+        for r in rows
+    ]
+    points = {p for r in rows for p in (r["point_a"], r["point_b"])}
+    return readings, points
+
+
+def _order_segments(db: sqlite3.Connection, order: sqlite3.Row | dict, pipes: list[PipeIn]):
+    """用领用时那版读数推算各管心相对板起点的区间，并扩出成段。"""
+    readings, points = _order_version_readings(db, order)
+    origin = order["start_point"]
+    intervals = point_intervals(readings, origin, [p.name for p in pipes])
+    if intervals is None:
+        raise SlotInputError(["领用版读数存在冲突，无法推算管心区间，请联系量尺员"])
+    return build_segments(pipes, intervals, points, origin)
+
+
+def slot_sheet_bundle(db: sqlite3.Connection, order: sqlite3.Row) -> dict:
+    """开槽单完整视图：参数、管位、已锁槽、按件实时求解的排槽结果。"""
+    sheet = get_slot_sheet(db, order["id"])
+    _readings, points = _order_version_readings(db, order)
+    known_points = sorted(points | {order["start_point"]})
+    if sheet is None:
+        return {
+            "sheet": None,
+            "pipes": [],
+            "locks": [],
+            "pieces": [],
+            "known_points": known_points,
+        }
+
+    pipe_rows = get_slot_pipes(db, sheet["id"])
+    pipes = [
+        PipeIn(seq=r["seq"], name=r["name"], clear_width_mm=r["clear_width_mm"])
+        for r in pipe_rows
+    ]
+    locks = get_slot_locks(db, sheet["id"])
+    locks_by_piece: dict[int, list[tuple[float, float]]] = {}
+    for lk in locks:
+        locks_by_piece.setdefault(lk["piece_no"], []).append(
+            (lk["start_mm"], lk["end_mm"])
+        )
+
+    pieces = []
+    segments = _order_segments(db, order, pipes) if pipes else []
+    for piece_no in range(1, order["qty"] + 1):
+        locked = locks_by_piece.get(piece_no, [])
+        plan = plan_piece(
+            segments,
+            locked,
+            sheet["max_slot_width_mm"],
+            sheet["min_leftover_mm"],
+            sheet["board_len_mm"],
+        )
+        plan["piece_no"] = piece_no
+        plan["locked_slot_count"] = len(locked)
+        pieces.append(plan)
+
+    return {
+        "sheet": sheet,
+        "pipes": pipe_rows,
+        "locks": locks,
+        "pieces": pieces,
+        "known_points": known_points,
+    }
+
+
+def save_slot_sheet(
+    db: sqlite3.Connection,
+    order: sqlite3.Row,
+    max_slot_width,
+    min_leftover,
+    pipe_rows: list[dict],
+) -> dict:
+    """保存管位与参数并排槽。任一件排不下则整笔不落库（原加工单照用）。"""
+    max_w, min_left = parse_params(max_slot_width, min_leftover)
+    pipes = parse_pipes(pipe_rows)
+    segments = _order_segments(db, order, pipes)
+
+    board_len = float(order["snapshot_low_mm"])  # 板长按原单下限算
+    sheet = get_slot_sheet(db, order["id"])
+    locks_by_piece: dict[int, list[tuple[float, float]]] = {}
+    if sheet is not None:
+        for lk in get_slot_locks(db, sheet["id"]):
+            locks_by_piece.setdefault(lk["piece_no"], []).append(
+                (lk["start_mm"], lk["end_mm"])
+            )
+
+    reasons: list[str] = []
+    for piece_no in range(1, order["qty"] + 1):
+        plan = plan_piece(
+            segments, locks_by_piece.get(piece_no, []), max_w, min_left, board_len
+        )
+        if not plan["ok"]:
+            reasons.extend(f"件 {piece_no}：{r}" for r in plan["reasons"])
+    if reasons:
+        raise SlotPlanError(reasons)
+
+    ts = now_str()
+    if sheet is None:
+        cur = db.execute(
+            "INSERT INTO slot_sheets (order_id, max_slot_width_mm, min_leftover_mm, "
+            "board_len_mm, plan_token, created_at, updated_at) "
+            "VALUES (?,?,?,?,1,?,?)",
+            (order["id"], max_w, min_left, board_len, ts, ts),
+        )
+        sheet_id = cur.lastrowid
+    else:
+        sheet_id = sheet["id"]
+        db.execute(
+            "UPDATE slot_sheets SET max_slot_width_mm=?, min_leftover_mm=?, "
+            "board_len_mm=?, plan_token=plan_token+1, updated_at=? WHERE id=?",
+            (max_w, min_left, board_len, ts, sheet_id),
+        )
+    db.execute("DELETE FROM slot_pipes WHERE sheet_id=?", (sheet_id,))
+    for p in pipes:
+        db.execute(
+            "INSERT INTO slot_pipes (sheet_id, seq, name, clear_width_mm) "
+            "VALUES (?,?,?,?)",
+            (sheet_id, p.seq, p.name, p.clear_width_mm),
+        )
+    db.commit()
+    return slot_sheet_bundle(db, order)
+
+
+def lock_piece_slots(
+    db: sqlite3.Connection, order: sqlite3.Row, piece_no: int, token
+) -> dict:
+    """锁定某件当前排法的全部槽位（开锯前）。旧页面令牌过期则 409 退回。"""
+    sheet = get_slot_sheet(db, order["id"])
+    if sheet is None:
+        raise SlotInputError(["该领用单还没有开槽单，请先保存管位并排槽"])
+    if not 1 <= piece_no <= order["qty"]:
+        raise SlotInputError([f"件号 {piece_no} 超出范围（1~{order['qty']}）"])
+    try:
+        token_i = int(token)
+    except (TypeError, ValueError):
+        raise SlotStaleToken("槽位版本令牌无效，请刷新页面后重试") from None
+    if token_i != sheet["plan_token"]:
+        raise SlotStaleToken(
+            "您看到的是旧页面的槽位，期间槽位已被修改；本次锁定已退回，"
+            "请核对刷新后的当前槽位再操作"
+        )
+
+    bundle = slot_sheet_bundle(db, order)
+    plan = bundle["pieces"][piece_no - 1]
+    if not plan["ok"]:
+        raise SlotPlanError([f"件 {piece_no}：{r}" for r in plan["reasons"]])
+
+    ts = now_str()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        # 事务内复核令牌，防止两个请求同时锁定。
+        current = db.execute(
+            "SELECT plan_token FROM slot_sheets WHERE id=?", (sheet["id"],)
+        ).fetchone()["plan_token"]
+        if current != token_i:
+            db.rollback()
+            raise SlotStaleToken(
+                "您看到的是旧页面的槽位，期间槽位已被修改；本次锁定已退回，"
+                "请核对刷新后的当前槽位再操作"
+            )
+        db.execute(
+            "DELETE FROM slot_locks WHERE sheet_id=? AND piece_no=?",
+            (sheet["id"], piece_no),
+        )
+        for slot in plan["slots"]:
+            db.execute(
+                "INSERT INTO slot_locks (sheet_id, piece_no, start_mm, end_mm, "
+                "locked_at) VALUES (?,?,?,?,?)",
+                (sheet["id"], piece_no, slot["start_mm"], slot["end_mm"], ts),
+            )
+        db.execute(
+            "UPDATE slot_sheets SET plan_token=plan_token+1, updated_at=? WHERE id=?",
+            (ts, sheet["id"]),
+        )
+        db.commit()
+    except SlotStaleToken:
+        raise
+    except Exception:
+        db.rollback()
+        raise
+    return slot_sheet_bundle(db, order)
+
+
+def slot_summary_for_order(db: sqlite3.Connection, order_id: int) -> dict | None:
+    """领用单详情页用的开槽单摘要（无开槽单时返回 None）。"""
+    sheet = get_slot_sheet(db, order_id)
+    if sheet is None:
+        return None
+    pipe_count = db.execute(
+        "SELECT COUNT(*) FROM slot_pipes WHERE sheet_id=?", (sheet["id"],)
+    ).fetchone()[0]
+    lock_row = db.execute(
+        "SELECT COUNT(*) AS n, COUNT(DISTINCT piece_no) AS pieces "
+        "FROM slot_locks WHERE sheet_id=?",
+        (sheet["id"],),
+    ).fetchone()
+    return {
+        "sheet": sheet,
+        "pipe_count": pipe_count,
+        "locked_slot_count": lock_row["n"],
+        "locked_piece_count": lock_row["pieces"],
+    }

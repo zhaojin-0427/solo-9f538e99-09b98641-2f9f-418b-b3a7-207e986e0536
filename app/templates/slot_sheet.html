@@ -1,0 +1,201 @@
+{% extends "base.html" %}
+{% from "macros.html" import mm %}
+{% block title %}墙板开槽单 · {{ order.order_no }}{% endblock %}
+{% block content %}
+<p class="breadcrumb">
+  <a href="{{ url_for('web.orders') }}">领用单</a> /
+  <a href="{{ url_for('web.order_detail', order_id=order.id) }}">{{ order.order_no }}</a> /
+  <span>墙板开槽单</span>
+</p>
+
+{% set sheet = bundle.sheet %}
+{% set form_params = form if form else none %}
+
+<section class="card">
+  <div class="card-head">
+    <h1>墙板开槽单 <span class="title-sub">{{ order.order_no }} · 板号 {{ order.board_no }}</span></h1>
+    {% if sheet %}<span class="badge badge-muted">槽位版本 #{{ sheet.plan_token }}</span>{% endif %}
+  </div>
+  <div class="snapshot-meta">
+    起止点 {{ order.start_point }} → {{ order.end_point }}
+    ｜ 原单区间 {{ mm(order.snapshot_low_mm) }} ~ {{ mm(order.snapshot_high_mm) }} mm（v{{ order.version_no }} 快照）
+    ｜ <strong>板长按原单下限 {{ mm(order.snapshot_low_mm) }} mm 计</strong>
+    ｜ 共 {{ order.qty }} 件（件号 1~{{ order.qty }}，同单分别排槽）
+  </div>
+  <p class="muted small">
+    管心区间用<strong>领用时那版（v{{ order.version_no }}）读数</strong>推算；每根管的区间向左右各放半个净宽，
+    扩出的整段须由同一个槽容纳；板两端与槽间至少留足所填最小留料宽。
+    排槽先求新增槽数最少，同数时取新增总槽宽最小。
+  </p>
+</section>
+
+{% if stale_error %}
+<div class="banner banner-danger"><strong>锁槽被退回：</strong>{{ stale_error }}</div>
+{% endif %}
+{% if save_errors %}
+<div class="banner banner-danger">
+  <strong>录入有误，未保存：</strong>
+  <ul class="error-list">{% for e in save_errors %}<li>{{ e }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+{% if plan_reasons %}
+<div class="banner banner-danger">
+  <strong>排不下，本次修改未保存，原加工单照用：</strong>
+  <ul class="error-list">{% for r in plan_reasons %}<li>{{ r }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+
+<section class="card">
+  <h2>① 录入管位与限宽（最多 {{ max_pipes }} 根管，尺寸均 mm）</h2>
+  <form method="post" action="{{ url_for('web.order_slots_save', order_id=order.id) }}" id="slot-form">
+    <div class="form-row">
+      <label class="field">
+        <span>单槽限宽 <em>*</em></span>
+        <input name="max_slot_width_mm" type="number" min="0" step="any" required
+               value="{{ form_params.max_slot_width_mm if form_params else (sheet.max_slot_width_mm if sheet else '') }}"
+               placeholder="如 260">
+      </label>
+      <label class="field">
+        <span>最小留料宽（板两端与槽间） <em>*</em></span>
+        <input name="min_leftover_mm" type="number" min="0" step="any" required
+               value="{{ form_params.min_leftover_mm if form_params else (sheet.min_leftover_mm if sheet else '') }}"
+               placeholder="如 80">
+      </label>
+    </div>
+
+    {% set form_pipes = form_params.pipes if form_params else none %}
+    <table class="grid edit-grid pipes-table" id="pipes-table">
+      <thead>
+        <tr><th style="width:56px">管号</th><th>管心点名（领用版基准线点）</th><th style="width:180px">所需净宽 (mm)</th><th style="width:64px"></th></tr>
+      </thead>
+      <tbody id="pipes-body">
+        {% if form_pipes %}
+          {% for p in form_pipes %}
+          <tr class="pipe-row">
+            <td class="pipe-seq mono">{{ loop.index }}</td>
+            <td><input name="pipe_name" list="point-options" value="{{ p.name }}" placeholder="如 B" autocomplete="off"></td>
+            <td><input name="pipe_width" type="number" min="0" step="any" value="{{ p.clear_width_mm }}" placeholder="如 120"></td>
+            <td><button type="button" class="btn-danger-ghost pipe-del">删除</button></td>
+          </tr>
+          {% endfor %}
+        {% elif bundle.pipes %}
+          {% for p in bundle.pipes %}
+          <tr class="pipe-row">
+            <td class="pipe-seq mono">{{ loop.index }}</td>
+            <td><input name="pipe_name" list="point-options" value="{{ p.name }}" placeholder="如 B" autocomplete="off"></td>
+            <td><input name="pipe_width" type="number" min="0" step="any" value="{{ p.clear_width_mm }}" placeholder="如 120"></td>
+            <td><button type="button" class="btn-danger-ghost pipe-del">删除</button></td>
+          </tr>
+          {% endfor %}
+        {% else %}
+          {% for _ in range(3) %}
+          <tr class="pipe-row">
+            <td class="pipe-seq mono">{{ loop.index }}</td>
+            <td><input name="pipe_name" list="point-options" value="" placeholder="如 B" autocomplete="off"></td>
+            <td><input name="pipe_width" type="number" min="0" step="any" value="" placeholder="如 120"></td>
+            <td><button type="button" class="btn-danger-ghost pipe-del">删除</button></td>
+          </tr>
+          {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+    <datalist id="point-options">
+      {% for pt in bundle.known_points %}<option value="{{ pt }}">{% endfor %}
+    </datalist>
+    <button type="button" class="btn btn-ghost btn-sm add-row" id="pipe-add">＋ 添加一根管</button>
+
+    <div class="form-actions">
+      <button class="btn btn-success btn-lg" type="submit">保存管位并排槽</button>
+      <span class="muted small">排不下会说明原因且不改原加工单；保存后槽位版本号 +1。</span>
+    </div>
+  </form>
+</section>
+
+{% if sheet %}
+<section class="card">
+  <h2>② 各件排槽结果（件号 1~{{ order.qty }}）</h2>
+  {% for piece in bundle.pieces %}
+  <div class="piece-block">
+    <div class="piece-head">
+      <h3>件 {{ piece.piece_no }}</h3>
+      {% if piece.locked_slot_count and piece.slots and piece.slots|selectattr('locked')|list|length == piece.slots|length %}
+        <span class="badge badge-ok">已锁定 · 可按刻度开锯</span>
+      {% elif piece.locked_slot_count %}
+        <span class="badge badge-amber">部分锁定（{{ piece.locked_slot_count }} 槽固定，{{ piece.new_slot_count }} 槽新增未锁）</span>
+      {% else %}
+        <span class="badge badge-muted">未锁定</span>
+      {% endif %}
+    </div>
+
+    {% if not piece.ok %}
+      <div class="banner banner-danger">
+        <strong>本件当前排不下：</strong>
+        <ul class="error-list">{% for r in piece.reasons %}<li>{{ r }}</li>{% endfor %}</ul>
+      </div>
+    {% else %}
+      <div class="slot-bar" title="板长 {{ mm(piece.board_len_mm) }} mm">
+        {% for s in piece.slots %}
+        <div class="slot-block {{ 'locked' if s.locked else 'new' }}"
+             style="left: {{ (s.start_mm / piece.board_len_mm * 100) | round(3) }}%; width: {{ ((s.width_mm) / piece.board_len_mm * 100) | round(3) }}%"
+             title="槽 {{ loop.index }}：{{ mm(s.start_mm) }} ~ {{ mm(s.end_mm) }} mm{{ '（已锁）' if s.locked else '（新增）' }}"></div>
+        {% endfor %}
+      </div>
+      <div class="slot-scale"><span>0</span><span>板长 {{ mm(piece.board_len_mm) }} mm</span></div>
+
+      <div class="table-wrap">
+        <table class="grid">
+          <thead>
+            <tr><th>槽号</th><th>起刻度 (mm)</th><th>止刻度 (mm)</th><th>槽宽 (mm)</th><th>容纳管位（管号·点名·净宽 / 管心区间）</th><th>来源</th></tr>
+          </thead>
+          <tbody>
+            {% for s in piece.slots %}
+            <tr class="{{ 'row-current' if s.locked else '' }}">
+              <td class="mono">槽{{ loop.index }}</td>
+              <td class="interval">{{ mm(s.start_mm) }}</td>
+              <td class="interval">{{ mm(s.end_mm) }}</td>
+              <td class="interval">{{ mm(s.width_mm) }}</td>
+              <td>
+                {% for p in s.pipes %}
+                <div>管{{ p.seq }} · 点 {{ p.name }} · 净宽 {{ mm(p.clear_width_mm) }}
+                  <span class="muted small">（管心 {{ mm(p.center_low_mm) }}~{{ mm(p.center_high_mm) }}，扩出段 {{ mm(p.seg_low_mm) }}~{{ mm(p.seg_high_mm) }}）</span>
+                </div>
+                {% else %}<span class="muted">—</span>{% endfor %}
+              </td>
+              <td>{% if s.locked %}<span class="badge badge-ok">已锁</span>{% else %}<span class="badge badge-amber">新增</span>{% endif %}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <p class="muted small">
+        留料：板首 {{ mm(piece.leftover_mm[0]) }} mm
+        {% for g in piece.leftover_mm[1:-1] %}｜ 槽间 {{ mm(g) }} mm{% endfor %}
+        ｜ 板尾 {{ mm(piece.leftover_mm[-1]) }} mm
+        ｜ 新增槽 {{ piece.new_slot_count }} 个 · 新增总槽宽 {{ mm(piece.new_total_width_mm) }} mm
+      </p>
+
+      <form method="post" action="{{ url_for('web.order_slots_lock', order_id=order.id) }}"
+            onsubmit="return confirm('锁定件 {{ piece.piece_no }} 的全部槽位？锁定后起止刻度固定，开锯按此施工。');">
+        <input type="hidden" name="piece_no" value="{{ piece.piece_no }}">
+        <input type="hidden" name="plan_token" value="{{ sheet.plan_token }}">
+        <button class="btn btn-primary btn-sm" type="submit">🔒 锁定件 {{ piece.piece_no }} 槽位（开锯前）</button>
+      </form>
+    {% endif %}
+  </div>
+  {% endfor %}
+</section>
+{% else %}
+<section class="card">
+  <div class="banner banner-info">
+    该领用单还没有开槽单：在上方录入管位与限宽后「保存管位并排槽」，系统按领用版读数推算管心区间并给出各件槽位。
+  </div>
+</section>
+{% endif %}
+
+<div class="form-actions">
+  <a class="btn btn-ghost" href="{{ url_for('web.order_detail', order_id=order.id) }}">返回领用单</a>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='slot_sheet.js') }}"></script>
+{% endblock %}

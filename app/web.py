@@ -24,6 +24,7 @@ from .engine import (
     parse_inputs,
 )
 from .store import (
+    SlotStaleToken,
     create_order,
     create_revision,
     create_sheet,
@@ -40,11 +41,16 @@ from .store import (
     list_orders_for_board,
     list_sheets,
     list_versions,
+    lock_piece_slots,
     publish_version,
     replace_version_rows,
     save_check_report,
+    save_slot_sheet,
+    slot_sheet_bundle,
+    slot_summary_for_order,
     current_result_for_board,
 )
+from .slotting import MAX_PIPES, SlotInputError, SlotPlanError
 
 bp = Blueprint("web", __name__)
 
@@ -383,7 +389,183 @@ def order_detail(order_id: int):
         order=order,
         current=current,
         same_snapshot=bool(current and current["id"] == order["board_result_id"]),
+        slot_summary=slot_summary_for_order(db, order_id),
     )
+
+
+# ---------------------------------------------------------------------------
+# 墙板开槽单（领用单下属）
+# ---------------------------------------------------------------------------
+
+def _render_slot_sheet(
+    order,
+    status: int = 200,
+    save_errors: list[str] | None = None,
+    plan_reasons: list[str] | None = None,
+    stale_error: str | None = None,
+    form: dict | None = None,
+):
+    bundle = slot_sheet_bundle(get_db(), order)
+    return render_template(
+        "slot_sheet.html",
+        order=order,
+        bundle=bundle,
+        max_pipes=MAX_PIPES,
+        save_errors=save_errors,
+        plan_reasons=plan_reasons,
+        stale_error=stale_error,
+        form=form,
+    ), status
+
+
+def _slot_form_payload() -> dict:
+    names = request.form.getlist("pipe_name")
+    widths = request.form.getlist("pipe_width")
+    pipes = [
+        {"name": n, "clear_width_mm": w}
+        for n, w in zip(names, widths)
+        if (n or "").strip() or (w or "").strip()
+    ]
+    return {
+        "max_slot_width_mm": request.form.get("max_slot_width_mm", ""),
+        "min_leftover_mm": request.form.get("min_leftover_mm", ""),
+        "pipes": pipes,
+    }
+
+
+@bp.get("/orders/<int:order_id>/slots")
+def order_slots(order_id: int):
+    order = get_order(get_db(), order_id)
+    if order is None:
+        return _render_not_found("领用单不存在")
+    return _render_slot_sheet(order)
+
+
+@bp.post("/orders/<int:order_id>/slots/save")
+def order_slots_save(order_id: int):
+    db = get_db()
+    order = get_order(db, order_id)
+    if order is None:
+        return _render_not_found("领用单不存在")
+    form = _slot_form_payload()
+    try:
+        save_slot_sheet(
+            db, order, form["max_slot_width_mm"], form["min_leftover_mm"],
+            form["pipes"],
+        )
+    except SlotInputError as exc:
+        return _render_slot_sheet(order, 400, save_errors=exc.errors, form=form)
+    except SlotPlanError as exc:
+        return _render_slot_sheet(order, 422, plan_reasons=exc.reasons, form=form)
+    flash("开槽单已保存并排槽：各件槽位如下，开锯前可锁定。", "ok")
+    return redirect(url_for("web.order_slots", order_id=order_id))
+
+
+@bp.post("/orders/<int:order_id>/slots/lock")
+def order_slots_lock(order_id: int):
+    db = get_db()
+    order = get_order(db, order_id)
+    if order is None:
+        return _render_not_found("领用单不存在")
+    try:
+        piece_no = int(request.form.get("piece_no", "0"))
+    except ValueError:
+        piece_no = 0
+    token = request.form.get("plan_token", "")
+    try:
+        lock_piece_slots(db, order, piece_no, token)
+    except SlotStaleToken as exc:
+        return _render_slot_sheet(order, 409, stale_error=str(exc))
+    except SlotInputError as exc:
+        return _render_slot_sheet(order, 400, save_errors=exc.errors)
+    except SlotPlanError as exc:
+        return _render_slot_sheet(order, 422, plan_reasons=exc.reasons)
+    flash(f"件 {piece_no} 的槽位已锁定：起止刻度固定，开锯按此施工。", "ok")
+    return redirect(url_for("web.order_slots", order_id=order_id))
+
+
+def _bundle_json(bundle: dict) -> dict:
+    sheet = bundle["sheet"]
+    return {
+        "sheet": (
+            {
+                "max_slot_width_mm": sheet["max_slot_width_mm"],
+                "min_leftover_mm": sheet["min_leftover_mm"],
+                "board_len_mm": sheet["board_len_mm"],
+                "plan_token": sheet["plan_token"],
+                "updated_at": sheet["updated_at"],
+            }
+            if sheet
+            else None
+        ),
+        "pipes": [
+            {"seq": p["seq"], "name": p["name"], "clear_width_mm": p["clear_width_mm"]}
+            for p in bundle["pipes"]
+        ],
+        "locks": [
+            {
+                "piece_no": lk["piece_no"],
+                "start_mm": lk["start_mm"],
+                "end_mm": lk["end_mm"],
+                "locked_at": lk["locked_at"],
+            }
+            for lk in bundle["locks"]
+        ],
+        "pieces": bundle["pieces"],
+        "known_points": bundle["known_points"],
+    }
+
+
+@bp.get("/api/orders/<int:order_id>/slots")
+def api_order_slots(order_id: int):
+    order = get_order(get_db(), order_id)
+    if order is None:
+        return jsonify(ok=False, error="领用单不存在"), 404
+    return jsonify(ok=True, order_id=order_id, **_bundle_json(slot_sheet_bundle(get_db(), order)))
+
+
+@bp.post("/api/orders/<int:order_id>/slots/save")
+def api_order_slots_save(order_id: int):
+    db = get_db()
+    order = get_order(db, order_id)
+    if order is None:
+        return jsonify(ok=False, error="领用单不存在"), 404
+    payload = request.get_json(silent=True) or {}
+    try:
+        bundle = save_slot_sheet(
+            db,
+            order,
+            payload.get("max_slot_width_mm"),
+            payload.get("min_leftover_mm"),
+            payload.get("pipes") or [],
+        )
+    except SlotInputError as exc:
+        return jsonify(ok=False, errors=exc.errors), 400
+    except SlotPlanError as exc:
+        return jsonify(ok=False, error="排不下，原加工单照用", reasons=exc.reasons), 422
+    return jsonify(ok=True, **_bundle_json(bundle))
+
+
+@bp.post("/api/orders/<int:order_id>/slots/lock")
+def api_order_slots_lock(order_id: int):
+    db = get_db()
+    order = get_order(db, order_id)
+    if order is None:
+        return jsonify(ok=False, error="领用单不存在"), 404
+    payload = request.get_json(silent=True) or {}
+    try:
+        piece_no = int(payload.get("piece_no") or 0)
+    except (TypeError, ValueError):
+        piece_no = 0
+    try:
+        bundle = lock_piece_slots(db, order, piece_no, payload.get("plan_token"))
+    except SlotStaleToken as exc:
+        return jsonify(ok=False, error=str(exc), stale=True), 409
+    except SlotInputError as exc:
+        return jsonify(ok=False, errors=exc.errors), 400
+    except SlotPlanError as exc:
+        return jsonify(ok=False, error="排不下，原加工单照用", reasons=exc.reasons), 422
+    return jsonify(ok=True, **_bundle_json(bundle))
 
 
 @bp.get("/api/orders")

@@ -208,6 +208,72 @@ def main() -> int:
           status == 422 and statuses == {"SMK-U": "unbounded", "SMK-W": "too_wide"},
           f"status={status} {statuses}")
 
+    # ---- 墙板开槽单：排槽 -> 锁槽 -> 锁后改管失败 -> 旧页面锁槽退回 ----
+    # 复用前面 SMK-1 的领用单（快照 [2998,3002]，qty 2，基准点 A/B/C，板起点 A）
+    status, _, raw = request("GET", f"/api/orders/{order_id}/slots")
+    check("开槽单初始为空", status == 200 and j(raw)["sheet"] is None, raw[:160])
+
+    status, _, raw = request("POST", f"/api/orders/{order_id}/slots/save", json_body={
+        "max_slot_width_mm": 300, "min_leftover_mm": 50,
+        "pipes": [{"name": "B", "clear_width_mm": 120}]})
+    sd = j(raw)
+    slot0 = sd["pieces"][0]["slots"][0] if sd and sd.get("pieces") else {}
+    check("保存管位并排槽：件1 一槽 [939,1061]",
+          status == 200 and sd.get("ok") and len(sd["pieces"]) == 2
+          and slot0.get("start_mm") == 939.0 and slot0.get("end_mm") == 1061.0,
+          raw[:240])
+    token = sd["sheet"]["plan_token"]
+
+    status, _, raw = request("POST", f"/api/orders/{order_id}/slots/lock",
+                             json_body={"piece_no": 1, "plan_token": token + 999})
+    check("旧页面令牌锁槽被拒 409 并提示刷新",
+          status == 409 and j(raw).get("stale") is True and "刷新" in j(raw)["error"],
+          f"status={status}")
+    status, _, raw = request("POST", f"/api/orders/{order_id}/slots/lock",
+                             json_body={"piece_no": 1, "plan_token": token})
+    ld = j(raw)
+    check("正确令牌锁件 1 成功", status == 200 and ld["pieces"][0]["locked_slot_count"] == 1,
+          raw[:200])
+
+    status, _, raw = request("POST", f"/api/orders/{order_id}/slots/save", json_body={
+        "max_slot_width_mm": 300, "min_leftover_mm": 50,
+        "pipes": [{"name": "A", "clear_width_mm": 120}]})
+    check("锁槽后改管失败 422（管心贴板首，留料不足）",
+          status == 422 and any("留料" in r for r in j(raw).get("reasons", [])),
+          f"status={status} {raw[:200]}")
+    status, _, raw = request("GET", f"/api/orders/{order_id}/slots")
+    gd = j(raw)
+    check("排不下时原加工单照用（管位仍是点 B）",
+          status == 200 and [p["name"] for p in gd["pipes"]] == ["B"]
+          and gd["pieces"][0]["locked_slot_count"] == 1, raw[:200])
+
+    status, _, raw = request("POST", f"/api/orders/{order_id}/slots/save", json_body={
+        "max_slot_width_mm": 300, "min_leftover_mm": 50,
+        "pipes": [{"name": "B", "clear_width_mm": 100}]})
+    sd2 = j(raw)
+    check("改管后已锁槽仍可容纳新管（新增槽 0）",
+          status == 200 and sd2["pieces"][0]["new_slot_count"] == 0
+          and sd2["pieces"][0]["slots"][0]["locked"] is True, raw[:200])
+
+    status, _, page = request("GET", f"/orders/{order_id}/slots")
+    check("开槽单页面渲染（含起止刻度与已锁标记）",
+          status == 200 and "墙板开槽单" in page and "939.000" in page and "已锁" in page,
+          f"status={status}")
+    status, _, page = request("GET", f"/orders/{order_id}")
+    check("领用单详情页含开槽单入口", status == 200 and "墙板开槽单" in page, "")
+
+    # 种子演示单：B-103 开槽单（件 1 已锁 3 槽）
+    status, _, raw = request("GET", "/api/orders")
+    demo2 = next((o for o in j(raw)["orders"] if o["order_no"] == "LY-20261202-001"), None)
+    check("种子含 B-103 开槽演示领用单", demo2 is not None, "")
+    if demo2:
+        status, _, raw = request("GET", f"/api/orders/{demo2['id']}/slots")
+        dd = j(raw)
+        check("演示开槽单：件1 已锁 3 槽、件2 未锁、板长按原单下限",
+              status == 200 and dd["pieces"][0]["locked_slot_count"] == 3
+              and dd["pieces"][1]["locked_slot_count"] == 0
+              and dd["sheet"]["board_len_mm"] == demo2["snapshot_low_mm"], raw[:240])
+
     print(f"\n{CHECKS - len(FAILS)}/{CHECKS} 项冒烟检查通过")
     if FAILS:
         print("失败项:", ", ".join(FAILS))
